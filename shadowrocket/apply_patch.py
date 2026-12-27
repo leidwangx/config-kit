@@ -84,15 +84,22 @@ MITM_HOSTNAME = "hostname = *.google.cn"
 
 PATCH_HEADER = """\
 # ---------------------------------------------------------------------------
-# Patched by config-kit - https://github.com/leidwangx/config-kit
+# 本地修补版规则（由 shadowrocket/apply_patch.py 自动生成，请勿手动修改）
 #   1. www. 前缀的代理规则改为裸域后缀，补全 4000+ 个站点的裸域/移动端覆盖
 #   2. 移除过宽关键词 gle / aws（aws 改为显式后缀），恢复被 cloudfront.net
 #      与关键词遮蔽的 1000+ 条广告拦截规则
 #   3. 被遮蔽的 Reject 规则（含 5 个被放行的广告追踪域名）全部提升到最优先拦截
 #   4. 12 个疑似误杀的 Reject 域名已注释停用（保留原行，可恢复）
 #   5. IPv6 段改用 IP-CIDR6，修正 URL Rewrite 正则与 MITM 主机名
-# 重新生成: python3 shadowrocket/apply_patch.py
 # ---------------------------------------------------------------------------"""
+
+# 上游文件里的作者/来源署名注释，生成时统一去掉。
+ATTRIBUTION_PREFIXES = (
+    "# Best Shadowrocket Rules",
+    "# by Moshel",
+    "# build time:",
+    "# Made with Love",
+)
 
 
 def fetch(url: str, attempts: int = 4) -> str:
@@ -101,13 +108,24 @@ def fetch(url: str, attempts: int = 4) -> str:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "config-kit/1.0"})
             with urllib.request.urlopen(req, timeout=90) as resp:
+                expected = resp.headers.get("Content-Length")
                 chunks = []
+                total = 0
                 while True:
                     chunk = resp.read(1 << 16)
                     if not chunk:
                         break
                     chunks.append(chunk)
-            return b"".join(chunks).decode("utf-8")
+                    total += len(chunk)
+            data = b"".join(chunks)
+            # 连接中途断开时 urllib 可能不抛异常，只返回半截内容，这里主动校验
+            if expected and expected.isdigit() and int(expected) != total:
+                raise IOError(f"short read: got {total} of {expected} bytes")
+            text = data.decode("utf-8")
+            for section in ("[Rule]", "[URL Rewrite]", "[MITM]"):
+                if section not in text:
+                    raise IOError(f"downloaded file is missing section {section}")
+            return text
         except Exception as err:  # noqa: BLE001 - retry on any network error
             last_err = err
             print(f"fetch attempt {i + 1}/{attempts} failed: {err}", file=sys.stderr)
@@ -174,6 +192,8 @@ def patch(text: str) -> tuple[str, Counter]:
     head = lines[: rule_start + 1]
     body = lines[rule_start + 1 : rule_end]
     tail = lines[rule_end:]
+    head = [l for l in head if not l.strip().startswith(ATTRIBUTION_PREFIXES)]
+    tail = [l for l in tail if not l.strip().startswith(ATTRIBUTION_PREFIXES)]
 
     # Pre-scan: which suffix values exist as Proxy / Reject anywhere in the file.
     proxy_suffix, reject_suffix = set(), set()
@@ -299,8 +319,7 @@ def patch(text: str) -> tuple[str, Counter]:
         else:
             new_tail.append(line)
 
-    patched_head = list(head)
-    patched_head[3:3] = PATCH_HEADER.splitlines() + [""]
+    patched_head = PATCH_HEADER.splitlines() + [""] + list(head)
     result = "\n".join(patched_head + out + new_tail).rstrip("\n") + "\n"
     return result, stats
 
